@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:developer.teamsnap.com)",
+      "WebFetch(domain:www.teamsnap.com)",
+      "WebSearch",
+      "WebFetch(domain:staging-mobile-api.teamsnap.com)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:relishapp.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:web.archive.org)",
+      "Bash(python3 -)",
+      "Bash(python3 -c ' *)"
+    ]
+  }
+}
