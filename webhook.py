@@ -16,7 +16,7 @@ Handles:
 import json
 import os
 from datetime import datetime, timezone
-from flask import Flask, request, Response
+from flask import Flask, request, Response, jsonify
 from dotenv import load_dotenv
 from twilio.twiml.messaging_response import MessagingResponse
 from teamsnap_client import TeamSnapClient
@@ -26,6 +26,26 @@ load_dotenv(override=True)
 app = Flask(__name__)
 
 PENDING_FILE = os.path.join(os.path.dirname(__file__), "pending_responses.json")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
+
+@app.route("/pending", methods=["POST"])
+def update_pending():
+    """Receive pending responses from notify.py and save to disk."""
+    if WEBHOOK_SECRET and request.headers.get("X-Secret") != WEBHOOK_SECRET:
+        return jsonify({"error": "unauthorized"}), 401
+    data = request.get_json(force=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "expected a JSON object"}), 400
+    existing = {}
+    if os.path.exists(PENDING_FILE):
+        with open(PENDING_FILE) as f:
+            existing = json.load(f)
+    existing.update(data)
+    with open(PENDING_FILE, "w") as f:
+        json.dump(existing, f, indent=2)
+    print(f"[pending] Updated {len(data)} entr{'y' if len(data)==1 else 'ies'}, total {len(existing)}")
+    return jsonify({"ok": True, "total": len(existing)})
 
 KEYWORD_MAP = {
     "yes": 1, "y": 1,

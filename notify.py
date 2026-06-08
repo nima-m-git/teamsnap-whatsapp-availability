@@ -12,6 +12,7 @@ Usage:
 
 import json
 import os
+import requests as http_requests
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from twilio.rest import Client as TwilioClient
@@ -27,6 +28,8 @@ TWILIO_CONTENT_SID = os.getenv("TWILIO_CONTENT_SID")  # optional: quick-reply bu
 TEAM_NAME = os.getenv("TEAM_NAME", "")
 TEST_PHONE = os.getenv("TEST_PHONE")  # if set, redirect one message here for testing
 PENDING_FILE = os.path.join(os.path.dirname(__file__), "pending_responses.json")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")        # e.g. https://your-app.onrender.com
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
 
 def build_event_label(event: dict) -> str:
@@ -101,6 +104,21 @@ def main():
         os.environ["TWILIO_AUTH_TOKEN"],
     )
 
+    # In test mode, find the member whose phone matches TEST_PHONE so replies
+    # update their own availability rather than the displayed player's.
+    test_member = None
+    if TEST_PHONE:
+        all_members = ts.get_members()
+        for m in all_members:
+            if ts.get_e164_phone(m["id"]) == TEST_PHONE:
+                test_member = m
+                print(f"[TEST] Replies will update availability for: "
+                      f"{m.get('first_name')} {m.get('last_name')}\n")
+                break
+        if not test_member:
+            print(f"[TEST] Warning: no member found with phone {TEST_PHONE} — "
+                  f"replies will update the displayed player's availability\n")
+
     events = ts.get_upcoming_events(days_ahead=DAYS_AHEAD, games_only=GAMES_ONLY)
     print(f"Upcoming {'games' if GAMES_ONLY else 'events'} in next {DAYS_AHEAD} days: {len(events)}\n")
 
@@ -130,15 +148,29 @@ def main():
                 continue
 
             avail_id = avail_by_member.get(mid, {}).get("id")
-            message = format_message(member, event, location)
-            entry = {
-                "member_id": mid,
-                "event_id": eid,
-                "availability_id": avail_id,
-                "member_name": name,
-                "event_name": ename,
-                "event_date": event.get("start_date", ""),
-            }
+            display_member = test_member if (TEST_PHONE and test_member) else member
+            message = format_message(display_member, event, location)
+
+            # In test mode, point the pending entry at the tester's own record
+            if TEST_PHONE and test_member:
+                tmid = test_member.get("id")
+                entry = {
+                    "member_id": tmid,
+                    "event_id": eid,
+                    "availability_id": avail_by_member.get(tmid, {}).get("id"),
+                    "member_name": f"{test_member.get('first_name')} {test_member.get('last_name')}",
+                    "event_name": ename,
+                    "event_date": event.get("start_date", ""),
+                }
+            else:
+                entry = {
+                    "member_id": mid,
+                    "event_id": eid,
+                    "availability_id": avail_id,
+                    "member_name": name,
+                    "event_name": ename,
+                    "event_date": event.get("start_date", ""),
+                }
 
             if TEST_PHONE:
                 if TEST_PHONE not in pending:
@@ -146,7 +178,7 @@ def main():
                     pending.setdefault(TEST_PHONE, []).append(entry)
                     if not DRY_RUN:
                         try:
-                            sid = send_whatsapp(twilio, TEST_PHONE, member, event, message, location)
+                            sid = send_whatsapp(twilio, TEST_PHONE, display_member, event, message, location)
                             print(f"  SENT sid={sid}")
                             total_sent += 1
                         except Exception as e:
@@ -178,6 +210,25 @@ def main():
     with open(PENDING_FILE, "w") as f:
         json.dump(existing, f, indent=2)
     print(f"\nPending responses written to pending_responses.json")
+
+    if WEBHOOK_URL and pending:
+        try:
+            headers = {"Content-Type": "application/json"}
+            if WEBHOOK_SECRET:
+                headers["X-Secret"] = WEBHOOK_SECRET
+            r = http_requests.post(
+                f"{WEBHOOK_URL.rstrip('/')}/pending",
+                json=pending,
+                headers=headers,
+                timeout=10,
+            )
+            if r.ok:
+                print(f"Pending data pushed to webhook server ({r.json().get('total')} total entries)")
+            else:
+                print(f"Warning: failed to push pending data to webhook: {r.status_code} {r.text}")
+        except Exception as e:
+            print(f"Warning: could not reach webhook server: {e}")
+
     print(f"=== Done. Sent: {total_sent}, Skipped/no-phone: {total_skipped} ===\n")
 
 
