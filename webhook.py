@@ -1,11 +1,12 @@
 """
 Flask webhook to receive WhatsApp replies and update TeamSnap availability.
 
+Stateless — no local file storage. When a player replies, their phone number
+is looked up directly in TeamSnap and any pending availabilities are updated.
+
 Setup:
-  1. flask --app webhook run --port 5000
-  2. Expose publicly:  ngrok http 5000
-  3. In Twilio sandbox settings, set "When a message comes in" to:
-       https://<your-ngrok-subdomain>.ngrok.io/webhook
+  Render: set TEAMSNAP_ACCESS_TOKEN, TEAMSNAP_TEAM_ID, TWILIO_* env vars
+  Twilio: set webhook URL to https://<your-app>.onrender.com/webhook
 
 Handles:
   "yes" / "y"    → status_code 1 (going)
@@ -13,10 +14,10 @@ Handles:
   "maybe"        → status_code 2 (maybe)
 """
 
-import json
 import os
-from datetime import datetime, timezone
-from flask import Flask, request, Response, jsonify
+import re
+from datetime import datetime
+from flask import Flask, request, Response
 from dotenv import load_dotenv
 from twilio.twiml.messaging_response import MessagingResponse
 from teamsnap_client import TeamSnapClient
@@ -25,38 +26,33 @@ load_dotenv(override=True)
 
 app = Flask(__name__)
 
-PENDING_FILE = os.path.join(os.path.dirname(__file__), "pending_responses.json")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
-
-
-@app.route("/pending", methods=["POST"])
-def update_pending():
-    """Receive pending responses from notify.py and save to disk."""
-    if WEBHOOK_SECRET and request.headers.get("X-Secret") != WEBHOOK_SECRET:
-        return jsonify({"error": "unauthorized"}), 401
-    data = request.get_json(force=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "expected a JSON object"}), 400
-    existing = {}
-    if os.path.exists(PENDING_FILE):
-        with open(PENDING_FILE) as f:
-            existing = json.load(f)
-    existing.update(data)
-    with open(PENDING_FILE, "w") as f:
-        json.dump(existing, f, indent=2)
-    print(f"[pending] Updated {len(data)} entr{'y' if len(data)==1 else 'ies'}, total {len(existing)}")
-    return jsonify({"ok": True, "total": len(existing)})
-
 KEYWORD_MAP = {
     "yes": 1, "y": 1,
     "no": 0,  "n": 0,
     "maybe": 2,
 }
-
 HELP_TEXT = "Reply *YES*, *NO*, or *MAYBE* to update your availability."
+DAYS_AHEAD = int(os.getenv("DAYS_AHEAD", "14"))
+GAMES_ONLY = os.getenv("GAMES_ONLY", "true").lower() != "false"
+COUNTRY_CODE = os.getenv("COUNTRY_CODE", "1")
 
 
-def format_date(iso_str: str) -> str:
+def _normalize_phone(raw: str) -> str | None:
+    raw = str(raw).strip()
+    if raw.startswith("+"):
+        digits = re.sub(r"\D", "", raw)
+        return f"+{digits}" if len(digits) >= 7 else None
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return None
+    if digits.startswith(COUNTRY_CODE) and len(digits) > len(COUNTRY_CODE) + 6:
+        return f"+{digits}"
+    if digits.startswith("0"):
+        digits = digits[1:]
+    return f"+{COUNTRY_CODE}{digits}"
+
+
+def _format_date(iso_str: str) -> str:
     try:
         dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
         return dt.strftime("%A %-d %B")
@@ -64,12 +60,14 @@ def format_date(iso_str: str) -> str:
         return iso_str
 
 
+@app.route("/health", methods=["GET"])
+def health():
+    return "ok", 200
+
+
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    from_raw = request.form.get("From") or ""          # "whatsapp:+16476480451"
-    phone = from_raw.replace("whatsapp:", "")
-
-    # Prefer ButtonPayload (set in quick-reply template) over free-text Body
+    phone = (request.form.get("From") or "").replace("whatsapp:", "")
     button_payload = (request.form.get("ButtonPayload") or "").strip().lower()
     body = button_payload or (request.form.get("Body") or "").strip().lower()
 
@@ -77,50 +75,53 @@ def webhook():
     status_code = KEYWORD_MAP.get(body)
 
     if status_code is None:
-        display = body or "(empty)"
-        resp.message(f"Sorry, I didn't understand '{display}'.\n\n{HELP_TEXT}")
+        resp.message(f"Sorry, I didn't understand '{body or '(empty)'}'.\n\n{HELP_TEXT}")
         return Response(str(resp), mimetype="text/xml")
 
-    if not os.path.exists(PENDING_FILE):
-        resp.message("No pending availability requests found for your number.")
+    ts = TeamSnapClient()
+
+    # Find the member whose phone matches the sender
+    number_records = ts._items(
+        ts._get("/member_phone_numbers/search", params={"team_id": ts.team_id})
+    )
+    member_id = next(
+        (n["member_id"] for n in number_records
+         if _normalize_phone(str(n.get("phone_number", ""))) == phone),
+        None,
+    )
+
+    if not member_id:
+        resp.message("We couldn't find your number in TeamSnap. Make sure your phone number is saved in your TeamSnap profile, then try again.")
         return Response(str(resp), mimetype="text/xml")
 
-    with open(PENDING_FILE) as f:
-        pending = json.load(f)
-
-    entries = pending.get(phone)
-    if not entries:
-        resp.message("No pending availability requests found for your number.")
-        return Response(str(resp), mimetype="text/xml")
-
-    client = TeamSnapClient()
+    # Update all upcoming games where they haven't replied yet
+    events = ts.get_upcoming_events(days_ahead=DAYS_AHEAD, games_only=GAMES_ONLY)
     updated, failed = [], []
 
-    for entry in entries:
-        avail_id = entry.get("availability_id")
-        label = f"{entry.get('event_name', 'Game')} ({format_date(entry.get('event_date', ''))})"
-        if not avail_id:
-            failed.append(label)
-            continue
-        try:
-            client.update_availability(avail_id, status_code)
-            updated.append(label)
-            print(f"[webhook] {phone} → {body} → availability {avail_id} set to {status_code}")
-        except Exception as e:
-            print(f"[webhook] ERROR updating availability {avail_id}: {e}")
-            failed.append(label)
+    for event in events:
+        avails = ts.get_availabilities(event["id"])
+        for a in avails:
+            if a["member_id"] == member_id and a.get("status_code") is None:
+                label = f"{event.get('name', 'Game')} ({_format_date(event.get('start_date', ''))})"
+                try:
+                    ts.update_availability(a["id"], status_code)
+                    updated.append(label)
+                    print(f"[webhook] {phone} → {body} → availability {a['id']} set to {status_code}")
+                except Exception as e:
+                    print(f"[webhook] ERROR {a['id']}: {e}")
+                    failed.append(label)
 
-    # Remove this player from pending now that they've responded
-    del pending[phone]
-    with open(PENDING_FILE, "w") as f:
-        json.dump(pending, f, indent=2)
+    if not updated and not failed:
+        resp.message("You've already marked your availability for all upcoming games. Thanks!")
+        return Response(str(resp), mimetype="text/xml")
 
     status_labels = {1: "YES ✅", 2: "MAYBE 🤔", 0: "NOT GOING ❌"}
-    response_label = status_labels[status_code]
-
     lines = []
     if updated:
-        lines.append(f"Got it! Marked you as *{response_label}* for: {', '.join(updated)}. TeamSnap has been updated.")
+        lines.append(
+            f"Got it! Marked you as *{status_labels[status_code]}* for: "
+            f"{', '.join(updated)}. TeamSnap has been updated."
+        )
     if failed:
         lines.append(f"Could not update: {', '.join(failed)} — please update TeamSnap directly.")
 

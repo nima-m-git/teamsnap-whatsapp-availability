@@ -10,7 +10,6 @@ Usage:
   DRY_RUN=false python notify.py       # live send
 """
 
-import json
 import os
 import requests as http_requests
 from datetime import datetime, timezone
@@ -27,9 +26,7 @@ TWILIO_FROM = os.getenv("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886")
 TWILIO_CONTENT_SID = os.getenv("TWILIO_CONTENT_SID")  # optional: quick-reply buttons template SID
 TEAM_NAME = os.getenv("TEAM_NAME", "")
 TEST_PHONE = os.getenv("TEST_PHONE")  # if set, redirect one message here for testing
-PENDING_FILE = os.path.join(os.path.dirname(__file__), "pending_responses.json")
-WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")        # e.g. https://your-app.onrender.com
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 
 
 def build_event_label(event: dict) -> str:
@@ -79,15 +76,18 @@ def format_message(member: dict, event: dict, location: str) -> str:
 def send_whatsapp(twilio: TwilioClient, to_number: str, member: dict, event: dict, body: str, location: str) -> str:
     kwargs = dict(from_=TWILIO_FROM, to=f"whatsapp:{to_number}")
     if TWILIO_CONTENT_SID:
-        kwargs["content_sid"] = TWILIO_CONTENT_SID
-        kwargs["content_variables"] = json.dumps({
-            "1": member.get("first_name", ""),
+        cv = json.dumps({
+            "1": member.get("first_name") or "there",
             "2": build_event_label(event),
-            "3": format_date(event.get("start_date", "")),
-            "4": location or "TBD",
+            "3": format_date(event.get("start_date", "")) or "TBD",
+            "4": (location or "TBD").replace("\n", ", ").replace("\r", ""),
         })
-    else:
-        kwargs["body"] = body
+        try:
+            msg = twilio.messages.create(**kwargs, content_sid=TWILIO_CONTENT_SID, content_variables=cv)
+            return msg.sid
+        except Exception as e:
+            print(f"  [template] Failed ({e}), falling back to plain text")
+    kwargs["body"] = body
     msg = twilio.messages.create(**kwargs)
     return msg.sid
 
@@ -97,6 +97,13 @@ def main():
     if TEST_PHONE:
         mode += f" · TEST→{TEST_PHONE}"
     print(f"\n=== notify.py [{mode}] — {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} ===\n")
+
+    if WEBHOOK_URL and not DRY_RUN:
+        try:
+            http_requests.get(f"{WEBHOOK_URL.rstrip('/')}/health", timeout=60)
+            print("Webhook server warmed up\n")
+        except Exception as e:
+            print(f"Warning: could not pre-warm webhook server: {e}\n")
 
     ts = TeamSnapClient()
     twilio = None if DRY_RUN else TwilioClient(
@@ -124,112 +131,64 @@ def main():
 
     total_sent = 0
     total_skipped = 0
-    pending = {}
 
     for event in events:
         eid = event.get("id")
         ename = build_event_label(event)
 
-        availabilities = ts.get_availabilities(eid)
-        avail_by_member = {a["member_id"]: a for a in availabilities}
         location = build_location(event, ts)
 
         non_responders = ts.get_non_responders(eid)
-        print(f"[{ename}] {len(non_responders)} non-responders — {format_date(event.get('start_date',''))} — {location or 'no location'}")
+        non_responders_sorted = sorted(
+            non_responders,
+            key=lambda m: f"{m.get('first_name','')} {m.get('last_name','')}".lower()
+        )
+        print(f"\n{ename}")
+        print(f"{format_date(event.get('start_date',''))} — {location or 'no location'}")
+        print(f"Haven't replied: {len(non_responders)}")
+        print()
 
-        for member in non_responders:
+        for member in non_responders_sorted:
             mid = member.get("id")
             name = f"{member.get('first_name')} {member.get('last_name')}"
             phone = ts.get_e164_phone(mid)
 
             if not phone:
-                print(f"  SKIP {name} — no phone number")
+                print(f"  {name:<30} SKIP — no phone")
                 total_skipped += 1
                 continue
 
-            avail_id = avail_by_member.get(mid, {}).get("id")
             display_member = test_member if (TEST_PHONE and test_member) else member
             message = format_message(display_member, event, location)
 
-            # In test mode, point the pending entry at the tester's own record
-            if TEST_PHONE and test_member:
-                tmid = test_member.get("id")
-                entry = {
-                    "member_id": tmid,
-                    "event_id": eid,
-                    "availability_id": avail_by_member.get(tmid, {}).get("id"),
-                    "member_name": f"{test_member.get('first_name')} {test_member.get('last_name')}",
-                    "event_name": ename,
-                    "event_date": event.get("start_date", ""),
-                }
-            else:
-                entry = {
-                    "member_id": mid,
-                    "event_id": eid,
-                    "availability_id": avail_id,
-                    "member_name": name,
-                    "event_name": ename,
-                    "event_date": event.get("start_date", ""),
-                }
-
             if TEST_PHONE:
-                if TEST_PHONE not in pending:
-                    print(f"  [TEST] → {name} redirected to {TEST_PHONE}:\n    {message}")
-                    pending.setdefault(TEST_PHONE, []).append(entry)
+                if total_sent == 0:
                     if not DRY_RUN:
                         try:
-                            sid = send_whatsapp(twilio, TEST_PHONE, display_member, event, message, location)
-                            print(f"  SENT sid={sid}")
+                            send_whatsapp(twilio, TEST_PHONE, display_member, event, message, location)
+                            print(f"  {name:<30} SENT [TEST]")
                             total_sent += 1
                         except Exception as e:
-                            print(f"  ERROR: {e}")
+                            print(f"  {name:<30} ERROR — {e}")
                             total_skipped += 1
+                    else:
+                        print(f"  {name:<30} [DRY TEST]")
                 else:
-                    print(f"  [TEST] SKIP {name} — test mode, one message only")
+                    print(f"  {name:<30} SKIP — test mode, one message only")
                 continue
 
             if DRY_RUN:
-                print(f"  [DRY] → {name} ({phone}):\n    {message}")
+                print(f"  {name:<30} [DRY]")
             else:
                 try:
-                    sid = send_whatsapp(twilio, phone, member, event, message, location)
-                    print(f"  SENT → {name} ({phone}) sid={sid}")
+                    send_whatsapp(twilio, phone, member, event, message, location)
+                    print(f"  {name:<30} SENT")
                     total_sent += 1
                 except Exception as e:
-                    print(f"  ERROR → {name} ({phone}): {e}")
+                    print(f"  {name:<30} ERROR — {e}")
                     total_skipped += 1
-                    continue
 
-            pending.setdefault(phone, []).append(entry)
-
-    existing = {}
-    if os.path.exists(PENDING_FILE):
-        with open(PENDING_FILE) as f:
-            existing = json.load(f)
-    existing.update(pending)
-    with open(PENDING_FILE, "w") as f:
-        json.dump(existing, f, indent=2)
-    print(f"\nPending responses written to pending_responses.json")
-
-    if WEBHOOK_URL and pending:
-        try:
-            headers = {"Content-Type": "application/json"}
-            if WEBHOOK_SECRET:
-                headers["X-Secret"] = WEBHOOK_SECRET
-            r = http_requests.post(
-                f"{WEBHOOK_URL.rstrip('/')}/pending",
-                json=pending,
-                headers=headers,
-                timeout=10,
-            )
-            if r.ok:
-                print(f"Pending data pushed to webhook server ({r.json().get('total')} total entries)")
-            else:
-                print(f"Warning: failed to push pending data to webhook: {r.status_code} {r.text}")
-        except Exception as e:
-            print(f"Warning: could not reach webhook server: {e}")
-
-    print(f"=== Done. Sent: {total_sent}, Skipped/no-phone: {total_skipped} ===\n")
+    print(f"\n=== Done. Sent: {total_sent}, Skipped/no-phone: {total_skipped} ===\n")
 
 
 if __name__ == "__main__":
