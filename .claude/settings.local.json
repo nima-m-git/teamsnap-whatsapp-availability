@@ -10,7 +10,13 @@
       "WebFetch(domain:raw.githubusercontent.com)",
       "WebFetch(domain:web.archive.org)",
       "Bash(python3 -)",
-      "Bash(python3 -c ' *)"
+      "Bash(python3 -c ' *)",
+      "Bash(pip show *)",
+      "Bash(python3 -c \"import inspect; from twilio.rest.api.v2010.account.message import MessageList; print\\(inspect.signature\\(MessageList.create\\)\\)\")",
+      "WebFetch(domain:www.tickettailor.com)",
+      "mcp__Claude_in_Chrome__navigate",
+      "mcp__Claude_in_Chrome__tabs_context_mcp",
+      "Bash(python3 -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(f'{len\\(d\\)} entries: {list\\(d.keys\\(\\)\\)[:3]}'\\)\")"
     ]
   }
 }
