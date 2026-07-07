@@ -102,13 +102,17 @@ def main() -> None:
 
     ok = skipped = errors = 0
 
+    DEACTIVATE_VALUES = {"quit", "left", "retired"}
+    NO_PHONE_VALUES = {"n/a", "na", "none"}
+
     for name_raw, phone_raw in rows:
-        if not phone_raw.strip():
+        phone_clean = phone_raw.strip()
+        if not phone_clean:
             continue  # no number yet — silently skip
 
-        phone = normalise_phone(phone_raw)
-        if not phone:
-            print(f"  SKIP  '{name_raw}' — could not parse phone '{phone_raw}'")
+        # No phone on file — skip without changing their player status
+        if phone_clean.lower() in NO_PHONE_VALUES:
+            print(f"  SKIP  '{name_raw}' — no phone on file")
             skipped += 1
             continue
 
@@ -129,6 +133,27 @@ def main() -> None:
 
         mid = member.get("id")
         full_name = f"{member.get('first_name')} {member.get('last_name')}"
+
+        # Mark as non-player only if they explicitly quit
+        if phone_clean.lower() in DEACTIVATE_VALUES:
+            if DRY_RUN:
+                print(f"  [DRY] DEACTIVATE {full_name} (phone='{phone_clean}')")
+            else:
+                try:
+                    ts.update_member(mid, {"is_non_player": True})
+                    print(f"  DEACTIVATE {full_name} (phone='{phone_clean}')")
+                    ok += 1
+                except Exception as e:
+                    body = getattr(getattr(e, "response", None), "text", "")
+                    print(f"  ERROR  {full_name}: {e}{(' — ' + body) if body else ''}")
+                    errors += 1
+            continue
+
+        phone = normalise_phone(phone_clean)
+        if not phone:
+            print(f"  SKIP  '{name_raw}' — could not parse phone '{phone_clean}'")
+            skipped += 1
+            continue
 
         # Check for existing phone numbers
         existing = ts.get_phone_numbers(mid)
